@@ -1,0 +1,1196 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List, Sequence, Tuple
+import math
+import random
+from pathlib import Path
+import matplotlib.pyplot as plt
+
+
+@dataclass(frozen=True)
+class PlantConfig:
+    max_power_mw: float = 100.0
+    max_flow_m3s: float = 120.0
+    water_value_eur_per_m3: float = 0.010
+    start_cost_eur: float = 500.0
+    stop_cost_eur: float = 100.0
+    # Very large penalty used to strongly discourage any deviation between
+    # market-cleared production and physical production. Imbalance is still
+    # allowed as a last resort when the independently cleared market schedule
+    # is physically incompatible with minimum up/down constraints.
+    imbalance_cost_eur_per_mwh: float = 1000.0
+    min_up_mtus: int = 1
+    min_down_mtus: int = 1
+    delta_t_hours: float = 1.0
+
+
+@dataclass(frozen=True)
+class OperatingPoint:
+    power_mw: float
+    efficiency: float
+
+
+@dataclass
+class BidSegment:
+    power_mw: float
+    threshold_eur_per_mwh: float
+
+
+@dataclass
+class Scenario:
+    name: str
+    prices_eur_per_mwh: List[float]
+    probability: float
+
+
+class HydroModel:
+    def __init__(self, config: PlantConfig, operating_points: Sequence[OperatingPoint]):
+        self.config = config
+        self.points = sorted(operating_points, key=lambda x: x.power_mw)
+        self.power_levels = [p.power_mw for p in self.points]
+        self.eff = {p.power_mw: p.efficiency for p in self.points}
+        self.full_load_efficiency = self.points[-1].efficiency
+
+    def flow_m3s(self, power_mw: float) -> float:
+        if power_mw <= 0:
+            return 0.0
+        load = power_mw / self.config.max_power_mw
+        return self.config.max_flow_m3s * load * self.full_load_efficiency / self.eff[power_mw]
+
+    def water_cost_eur(self, power_mw: float) -> float:
+        volume = self.flow_m3s(power_mw) * self.config.delta_t_hours * 3600.0
+        return volume * self.config.water_value_eur_per_m3
+
+    def water_value_eur_per_mwh(self, power_mw: float) -> float:
+        energy = power_mw * self.config.delta_t_hours
+        return 0.0 if energy <= 0 else self.water_cost_eur(power_mw) / energy
+
+    def transition_cost(self, previous_power: float, current_power: float) -> float:
+        was_on = previous_power > 0
+        is_on = current_power > 0
+        if not was_on and is_on:
+            return self.config.start_cost_eur
+        if was_on and not is_on:
+            return self.config.stop_cost_eur
+        return 0.0
+
+    def evaluate_fixed_schedule(self, schedule: Sequence[float], prices: Sequence[float]) -> float:
+        """Stage-2 evaluation of a fixed trajectory. Min up/down is not enforced here."""
+        value = 0.0
+        previous = 0.0
+        for p, lam in zip(schedule, prices):
+            value += lam * p * self.config.delta_t_hours
+            value -= self.water_cost_eur(p)
+            value -= self.transition_cost(previous, p)
+            previous = p
+        return value
+
+
+def optimize_physical_schedule(
+    model: HydroModel,
+    prices: Sequence[float],
+    market_schedule: Sequence[float] | None = None,
+) -> Tuple[List[float], float, float, float, float]:
+    """
+    Dynamic-programming commitment model.
+
+    If market_schedule is None, maximize deterministic operating value.
+    Otherwise market revenue is fixed and the DP minimizes physical costs plus imbalance.
+    """
+    cfg = model.config
+    T = len(prices)
+    initial_state = (False, cfg.min_down_mtus)  # (is_on, capped duration)
+    dp: Dict[Tuple[bool, int], float] = {initial_state: 0.0}
+    backs = []
+
+    for t in range(T):
+        new_dp = {}
+        back = {}
+        for (was_on, duration), old_value in dp.items():
+            for p in model.power_levels:
+                is_on = p > 0
+                if was_on and not is_on and duration < cfg.min_up_mtus:
+                    continue
+                if not was_on and is_on and duration < cfg.min_down_mtus:
+                    continue
+
+                if is_on == was_on:
+                    cap = cfg.min_up_mtus if is_on else cfg.min_down_mtus
+                    new_duration = min(duration + 1, cap)
+                else:
+                    new_duration = 1
+
+                state = (is_on, new_duration)
+                transition = 0.0
+                if not was_on and is_on:
+                    transition = cfg.start_cost_eur
+                elif was_on and not is_on:
+                    transition = cfg.stop_cost_eur
+
+                water = model.water_cost_eur(p)
+                if market_schedule is None:
+                    increment = prices[t] * p * cfg.delta_t_hours - water - transition
+                else:
+                    imbalance = cfg.imbalance_cost_eur_per_mwh * abs(p - market_schedule[t]) * cfg.delta_t_hours
+                    increment = -(water + transition + imbalance)
+
+                candidate = old_value + increment
+                if state not in new_dp or candidate > new_dp[state]:
+                    new_dp[state] = candidate
+                    back[state] = ((was_on, duration), p)
+
+        if not new_dp:
+            raise RuntimeError(f"No feasible states at MTU {t+1}")
+        dp = new_dp
+        backs.append(back)
+
+    state = max(dp, key=dp.get)
+    schedule = [0.0] * T
+    for t in reversed(range(T)):
+        prev_state, p = backs[t][state]
+        schedule[t] = p
+        state = prev_state
+
+    water_total = 0.0
+    transition_total = 0.0
+    imbalance_total = 0.0
+    previous = 0.0
+    for t, p in enumerate(schedule):
+        water_total += model.water_cost_eur(p)
+        transition_total += model.transition_cost(previous, p)
+        if market_schedule is not None:
+            imbalance_total += cfg.imbalance_cost_eur_per_mwh * abs(p - market_schedule[t]) * cfg.delta_t_hours
+        previous = p
+
+    if market_schedule is None:
+        return schedule, water_total, transition_total, 0.0, max(dp.values())
+
+    market_revenue = sum(lam * p * cfg.delta_t_hours for lam, p in zip(prices, market_schedule))
+    strategy_value = market_revenue - water_total - transition_total - imbalance_total
+    return schedule, water_total, transition_total, imbalance_total, strategy_value
+
+
+def stage_1_reference_plan(model: HydroModel, forecast_prices: Sequence[float]):
+    print("\n" + "=" * 80)
+    print("STAGE 1 - DETERMINISTIC REFERENCE PLAN")
+    print("=" * 80)
+    schedule, water, transitions, _, objective = optimize_physical_schedule(model, forecast_prices)
+    print("Forecast prices:     ", [round(x, 2) for x in forecast_prices])
+    print("Reference production:", schedule)
+    print(f"Water cost:           {water:,.2f} EUR")
+    print(f"Start/stop cost:      {transitions:,.2f} EUR")
+    print(f"Objective value:      {objective:,.2f} EUR")
+    return schedule, objective
+
+
+def intersection_x(m1: float, b1: float, m2: float, b2: float) -> float:
+    return (b1 - b2) / (m2 - m1)
+
+
+def upper_envelope(lines: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """Return [(slope, activation_price), ...] for max(m*x+b)."""
+    lines = sorted(lines)
+    unique = []
+    for m, b in lines:
+        if unique and abs(m - unique[-1][0]) < 1e-12:
+            if b > unique[-1][1]:
+                unique[-1] = (m, b)
+        else:
+            unique.append((m, b))
+
+    hull: List[Tuple[float, float]] = []
+    starts: List[float] = []
+    for m, b in unique:
+        while hull:
+            x = intersection_x(hull[-1][0], hull[-1][1], m, b)
+            if len(hull) == 1 or x > starts[-1]:
+                break
+            hull.pop()
+            starts.pop()
+        if not hull:
+            hull.append((m, b))
+            starts.append(-math.inf)
+        else:
+            x = intersection_x(hull[-1][0], hull[-1][1], m, b)
+            hull.append((m, b))
+            starts.append(x)
+    return [(hull[i][0], starts[i]) for i in range(len(hull))]
+
+
+def construct_tip_curve_for_mtu(model, forecast_prices, reference_schedule, t):
+    lam_f = forecast_prices[t]
+    dt = model.config.delta_t_hours
+    lines = []
+
+    print(f"\nMTU {t+1} - reference P={reference_schedule[t]:.1f} MW, price={lam_f:.2f} EUR/MWh")
+    print("  Perturbation results:")
+    for p in model.power_levels:
+        perturbed = list(reference_schedule)
+        perturbed[t] = p
+        Lambda = model.evaluate_fixed_schedule(perturbed, forecast_prices)
+        m = p * dt
+        b = Lambda - m * lam_f
+        lines.append((m, b))
+        print(f"    P={p:6.1f} MW | "
+      f"Water value={model.water_value_eur_per_mwh(p):7.2f} EUR/MWh | "
+      f"Lambda={Lambda:10.2f} EUR | "
+      f"J(lambda)={b:10.2f}+{m:6.2f}*lambda")
+
+    hull = upper_envelope(lines)
+    curve = [BidSegment(m / dt, start) for m, start in hull]
+    print("  Upper-envelope bid curve:")
+    for i, seg in enumerate(curve):
+        if i == 0:
+            print(f"    {seg.power_mw:6.1f} MW at lowest prices")
+        else:
+            print(f"    {seg.power_mw:6.1f} MW from {seg.threshold_eur_per_mwh:8.3f} EUR/MWh")
+
+    dominated = [p for p in model.power_levels if all(abs(p - s.power_mw) > 1e-9 for s in curve)]
+    if dominated:
+        print("  Dominated levels removed:", dominated)
+    return curve
+
+
+def stage_2_tip(model, forecast_prices, reference_schedule):
+    print("\n" + "=" * 80)
+    print("STAGE 2 - TEMPORALLY INDEPENDENT PERTURBATION")
+    print("=" * 80)
+    return [construct_tip_curve_for_mtu(model, forecast_prices, reference_schedule, t) for t in range(len(forecast_prices))]
+
+
+def clear_curve(curve: Sequence[BidSegment], price: float) -> float:
+    p = curve[0].power_mw
+    for seg in curve[1:]:
+        if price >= seg.threshold_eur_per_mwh:
+            p = seg.power_mw
+        else:
+            break
+    return p
+
+
+def clear_curves(curves, prices):
+    return [clear_curve(c, lam) for c, lam in zip(curves, prices)]
+
+
+
+def first_positive_segment(curve):
+    for seg in curve:
+        if seg.power_mw > 0:
+            return seg
+    return None
+
+
+def first_positive_threshold(curve):
+    seg = first_positive_segment(curve)
+    return None if seg is None else seg.threshold_eur_per_mwh
+
+
+def first_positive_power(curve):
+    seg = first_positive_segment(curve)
+    return None if seg is None else seg.power_mw
+
+
+def next_base_threshold_above_power(curve, power_mw):
+    for seg in curve:
+        if seg.power_mw > power_mw:
+            return seg.threshold_eur_per_mwh
+    return None
+
+
+def apply_commitment_bid_points(base_curves, commitment_points):
+    """
+    Apply an optimized OFF->ON bid point (quantity + threshold) to each MTU.
+
+    The compensated curve is:
+        OFF / lowest-price segment
+        -> optimized commitment quantity at optimized threshold
+        -> original deterministic TIP segments with higher production
+
+    This permits a new commitment quantity, such as 40 MW, even when the
+    deterministic upper envelope originally jumped directly from 0 to 100 MW.
+    """
+    out = []
+
+    for t, curve in enumerate(base_curves):
+        commit_power, commit_threshold = commitment_points[t]
+
+        new_curve = [
+            BidSegment(
+                curve[0].power_mw,
+                curve[0].threshold_eur_per_mwh,
+            ),
+            BidSegment(
+                float(commit_power),
+                float(commit_threshold),
+            ),
+        ]
+
+        # Keep only deterministic production points above the new commitment
+        # quantity. Their original TIP thresholds remain unchanged.
+        for seg in curve[1:]:
+            if (
+                seg.power_mw > commit_power + 1e-9
+                and seg.threshold_eur_per_mwh > commit_threshold + 1e-9
+            ):
+                new_curve.append(
+                    BidSegment(seg.power_mw, seg.threshold_eur_per_mwh)
+                )
+
+        out.append(new_curve)
+
+    return out
+
+
+def apply_commitment_thresholds(base_curves, thresholds):
+    """Backward-compatible threshold-only helper."""
+    points = []
+    for curve, threshold in zip(base_curves, thresholds):
+        power = first_positive_power(curve)
+        if power is None:
+            raise RuntimeError("Curve has no positive segment.")
+        points.append((power, threshold))
+
+    return apply_commitment_bid_points(base_curves, points)
+
+def generate_price_scenarios(forecast_prices, n_random=200, seed=42):
+    """
+    Generate stochastic electricity-price scenarios.
+
+    Default:
+        200 correlated random scenarios
+        13 explicit stress scenarios
+        213 scenarios in total
+
+    Probability weighting:
+        Random scenarios: 90%
+        Stress scenarios: 10%
+    """
+    rng = random.Random(seed)
+    T = len(forecast_prices)
+    scenarios = []
+
+    random_weight = 0.90
+    stress_weight = 0.10
+
+    # Persistent AR(1)-type forecast errors.
+    rho = 0.75
+    sigma = 12.0
+
+    for s in range(n_random):
+        errors = [rng.gauss(0.0, sigma)]
+
+        for _ in range(1, T):
+            innovation_std = sigma * math.sqrt(1.0 - rho * rho)
+            errors.append(
+                rho * errors[-1] + rng.gauss(0.0, innovation_std)
+            )
+
+        prices = [
+            forecast_prices[t] + errors[t]
+            for t in range(T)
+        ]
+
+        scenarios.append(
+            Scenario(
+                f"Random_{s+1}",
+                prices,
+                random_weight / n_random,
+            )
+        )
+
+    stress = []
+
+    # Broad level shifts.
+    stress.append(("Low_All_Day", [p - 25 for p in forecast_prices]))
+    stress.append(("Very_Low_All_Day", [p - 45 for p in forecast_prices]))
+    stress.append(("High_All_Day", [p + 30 for p in forecast_prices]))
+    stress.append(("Very_High_All_Day", [p + 55 for p in forecast_prices]))
+
+    mid = T // 2
+
+    # Short mid-horizon spike.
+    spike = list(forecast_prices)
+    spike[max(0, mid - 1)] += 70
+    spike[mid] += 70
+    stress.append(("Mid_Spike", spike))
+
+    # Short mid-horizon dip.
+    dip = list(forecast_prices)
+    dip[max(0, mid - 1)] -= 60
+    dip[mid] -= 60
+    stress.append(("Mid_Dip", dip))
+
+    # Strong alternating prices to provoke repeated commitment changes.
+    alternating = [
+        p + (25 if t % 2 == 0 else -25)
+        for t, p in enumerate(forecast_prices)
+    ]
+    stress.append(("Alternating_High_Low", alternating))
+
+    # Early price shock.
+    early_spike = list(forecast_prices)
+    early_spike[0] += 65
+    if T > 1:
+        early_spike[1] += 45
+    stress.append(("Early_Spike", early_spike))
+
+    early_dip = list(forecast_prices)
+    early_dip[0] -= 55
+    if T > 1:
+        early_dip[1] -= 35
+    stress.append(("Early_Dip", early_dip))
+
+    # Late price shock.
+    late_spike = list(forecast_prices)
+    late_spike[-1] += 65
+    if T > 1:
+        late_spike[-2] += 45
+    stress.append(("Late_Spike", late_spike))
+
+    late_dip = list(forecast_prices)
+    late_dip[-1] -= 55
+    if T > 1:
+        late_dip[-2] -= 35
+    stress.append(("Late_Dip", late_dip))
+
+    # Multi-MTU peak and valley.
+    broad_peak = list(forecast_prices)
+    broad_valley = list(forecast_prices)
+
+    for t in range(max(0, mid - 1), min(T, mid + 2)):
+        broad_peak[t] += 35
+        broad_valley[t] -= 35
+
+    stress.append(("Broad_Mid_Peak", broad_peak))
+    stress.append(("Broad_Mid_Valley", broad_valley))
+
+    stress_probability = stress_weight / len(stress)
+
+    for name, prices in stress:
+        scenarios.append(
+            Scenario(
+                name,
+                prices,
+                stress_probability,
+            )
+        )
+
+    # Normalize to exactly one probability mass.
+    total_probability = sum(s.probability for s in scenarios)
+    for s in scenarios:
+        s.probability /= total_probability
+
+    return scenarios
+
+
+
+def evaluate_commitment_bid_points(
+    model,
+    base_curves,
+    commitment_points,
+    scenarios,
+    details=False,
+):
+    curves = apply_commitment_bid_points(
+        base_curves,
+        commitment_points,
+    )
+
+    expected = 0.0
+    rows = []
+
+    for s in scenarios:
+        market = clear_curves(curves, s.prices_eur_per_mwh)
+
+        physical, water, transitions, imbalance, value = optimize_physical_schedule(
+            model,
+            s.prices_eur_per_mwh,
+            market,
+        )
+
+        expected += s.probability * value
+
+        if details:
+            rows.append(
+                (
+                    s,
+                    market,
+                    physical,
+                    water,
+                    transitions,
+                    imbalance,
+                    value,
+                )
+            )
+
+    return (expected, rows) if details else expected
+
+
+def evaluate_threshold_vector(
+    model,
+    base_curves,
+    thresholds,
+    scenarios,
+    details=False,
+):
+    """Backward-compatible threshold-only evaluation."""
+    points = []
+
+    for curve, threshold in zip(base_curves, thresholds):
+        power = first_positive_power(curve)
+        if power is None:
+            raise RuntimeError("Curve has no positive segment.")
+        points.append((power, threshold))
+
+    return evaluate_commitment_bid_points(
+        model,
+        base_curves,
+        points,
+        scenarios,
+        details=details,
+    )
+
+
+def candidate_commitment_bid_points(
+    model,
+    t,
+    base_curve,
+    scenarios,
+):
+    """
+    Candidate OFF->ON bid points.
+
+    Quantity candidates:
+        Every positive admissible plant operating point, including points that
+        were dominated in the deterministic Stage-2 upper envelope.
+
+    Threshold candidates:
+        The deterministic base commitment threshold and all scenario prices at
+        MTU t.
+
+    A candidate threshold must remain below the original deterministic
+    threshold of the next retained production point above the chosen
+    commitment quantity.
+    """
+    base_power = first_positive_power(base_curve)
+    base_threshold = first_positive_threshold(base_curve)
+
+    if base_power is None or base_threshold is None:
+        return []
+
+    candidates = set()
+
+    for power in [p for p in model.power_levels if p > 0]:
+        next_higher_threshold = next_base_threshold_above_power(
+            base_curve,
+            power,
+        )
+
+        # Testing every scenario price for every possible commitment quantity
+        # becomes expensive. Use a representative set of sorted scenario-price
+        # breakpoints while still evaluating every candidate against ALL scenarios.
+        all_prices = sorted(
+            {
+                float(s.prices_eur_per_mwh[t])
+                for s in scenarios
+            }
+        )
+
+        max_threshold_candidates = 31
+
+        if len(all_prices) <= max_threshold_candidates:
+            sampled_prices = all_prices
+        else:
+            sampled_prices = []
+            for k in range(max_threshold_candidates):
+                idx = round(
+                    k * (len(all_prices) - 1)
+                    / (max_threshold_candidates - 1)
+                )
+                sampled_prices.append(all_prices[idx])
+
+        threshold_candidates = {
+            float(base_threshold),
+            *sampled_prices,
+        }
+
+        for threshold in threshold_candidates:
+            if (
+                next_higher_threshold is not None
+                and threshold >= next_higher_threshold - 1e-9
+            ):
+                continue
+
+            candidates.add(
+                (float(power), float(threshold))
+            )
+
+    # Always retain the original deterministic first positive bid point.
+    candidates.add(
+        (float(base_power), float(base_threshold))
+    )
+
+    return sorted(
+        candidates,
+        key=lambda item: (item[0], item[1]),
+    )
+
+
+def optimize_commitment_bid_points(
+    model,
+    base_curves,
+    scenarios,
+    max_passes=10,
+):
+    """
+    Reoptimize both dimensions of the OFF->ON bid point:
+        1. commitment quantity [MW]
+        2. commitment threshold [EUR/MWh]
+
+    The optimization remains coordinate-wise across MTUs.
+    """
+    commitment_points = []
+
+    for curve in base_curves:
+        power = first_positive_power(curve)
+        threshold = first_positive_threshold(curve)
+
+        if power is None or threshold is None:
+            raise RuntimeError(
+                "Every curve must contain a positive segment in this demo."
+            )
+
+        commitment_points.append(
+            (float(power), float(threshold))
+        )
+
+    current = evaluate_commitment_bid_points(
+        model,
+        base_curves,
+        commitment_points,
+        scenarios,
+    )
+
+    print("\n" + "=" * 80)
+    print("STAGE 3 - STOCHASTIC COMMITMENT BID-POINT COMPENSATION")
+    print("=" * 80)
+    print(
+        "Reoptimizing BOTH OFF->ON quantity and OFF->ON threshold."
+    )
+    print(
+        f"Scenarios: {len(scenarios)}, "
+        f"probability sum={sum(s.probability for s in scenarios):.3f}"
+    )
+
+    random_count = sum(
+        s.name.startswith("Random_")
+        for s in scenarios
+    )
+    stress_count = len(scenarios) - random_count
+    random_probability = sum(
+        s.probability
+        for s in scenarios
+        if s.name.startswith("Random_")
+    )
+
+    print(
+        f"  Random scenarios: {random_count} "
+        f"(probability mass={random_probability:.3f})"
+    )
+    print(
+        f"  Stress scenarios: {stress_count} "
+        f"(probability mass={1.0-random_probability:.3f})"
+    )
+
+    print("\nInitial OFF->ON bid points:")
+    for t, (power, threshold) in enumerate(commitment_points):
+        print(
+            f"  MTU {t+1}: "
+            f"{power:6.1f} MW at "
+            f"{threshold:8.3f} EUR/MWh"
+        )
+
+    print(
+        f"\nInitial expected strategy value: "
+        f"{current:,.2f} EUR"
+    )
+
+    for pass_no in range(1, max_passes + 1):
+        print(
+            f"\n--- Coordinate optimization pass "
+            f"{pass_no} ---"
+        )
+
+        improved = False
+
+        for t in range(len(commitment_points)):
+            old_power, old_threshold = commitment_points[t]
+            best_point = commitment_points[t]
+            best_value = current
+
+            candidates = candidate_commitment_bid_points(
+                model,
+                t,
+                base_curves[t],
+                scenarios,
+            )
+
+            print(
+                f"MTU {t+1}: testing {len(candidates)} "
+                f"candidate (quantity, threshold) points"
+            )
+
+            for candidate in candidates:
+                trial = list(commitment_points)
+                trial[t] = candidate
+
+                value = evaluate_commitment_bid_points(
+                    model,
+                    base_curves,
+                    trial,
+                    scenarios,
+                )
+
+                if value > best_value + 1e-6:
+                    best_point = candidate
+                    best_value = value
+
+            if best_point != commitment_points[t]:
+                new_power, new_threshold = best_point
+
+                print(
+                    f"  ACCEPT "
+                    f"{old_power:.1f} MW @ "
+                    f"{old_threshold:.3f} "
+                    f"-> {new_power:.1f} MW @ "
+                    f"{new_threshold:.3f} EUR/MWh"
+                )
+
+                print(
+                    f"  Expected value: "
+                    f"{current:,.2f} -> "
+                    f"{best_value:,.2f} EUR"
+                )
+
+                commitment_points[t] = best_point
+                current = best_value
+                improved = True
+            else:
+                print("  No improvement")
+
+        if not improved:
+            print(
+                "No single-MTU bid-point improvement remains. "
+                "Converged."
+            )
+            break
+
+    return commitment_points, current
+
+
+def optimize_commitment_thresholds(
+    model,
+    base_curves,
+    scenarios,
+    max_passes=10,
+):
+    """
+    Backward-compatible wrapper around the new bid-point optimizer.
+    """
+    points, value = optimize_commitment_bid_points(
+        model,
+        base_curves,
+        scenarios,
+        max_passes=max_passes,
+    )
+
+    return [threshold for _, threshold in points], value
+
+def print_curves(title, curves):
+    print("\n" + "=" * 80)
+    print(title)
+    print("=" * 80)
+    for t, curve in enumerate(curves):
+        print(f"MTU {t+1}:")
+        for i, seg in enumerate(curve):
+            if i == 0:
+                print(f"  {seg.power_mw:6.1f} MW at lowest prices")
+            else:
+                print(f"  {seg.power_mw:6.1f} MW from {seg.threshold_eur_per_mwh:8.3f} EUR/MWh")
+
+
+def _curve_plot_range(curve):
+    finite_thresholds = [seg.threshold_eur_per_mwh for seg in curve if math.isfinite(seg.threshold_eur_per_mwh)]
+    if not finite_thresholds:
+        return 0.0, 100.0
+    xmin = min(finite_thresholds) - 15.0
+    xmax = max(finite_thresholds) + 15.0
+    if xmax <= xmin:
+        xmax = xmin + 50.0
+    return xmin, xmax
+
+
+def _curve_step_xy(curve, xmin=None, xmax=None):
+    if xmin is None or xmax is None:
+        xmin, xmax = _curve_plot_range(curve)
+
+    finite_segments = [seg for seg in curve if math.isfinite(seg.threshold_eur_per_mwh)]
+    thresholds = [seg.threshold_eur_per_mwh for seg in finite_segments]
+
+    x = [xmin]
+    y = [curve[0].power_mw]
+
+    for seg in curve[1:]:
+        if math.isfinite(seg.threshold_eur_per_mwh):
+            x.append(seg.threshold_eur_per_mwh)
+            y.append(seg.power_mw)
+
+    x.append(xmax)
+    y.append(curve[-1].power_mw)
+
+    return x, y
+
+
+def plot_bid_curve_comparison(
+    mtu_index,
+    deterministic_curve,
+    compensated_curve,
+    reference_price,
+    reference_power,
+    output_dir,
+):
+    xmin_det, xmax_det = _curve_plot_range(deterministic_curve)
+    xmin_cmp, xmax_cmp = _curve_plot_range(compensated_curve)
+    xmin = min(xmin_det, xmin_cmp)
+    xmax = max(xmax_det, xmax_cmp)
+
+    x1, y1 = _curve_step_xy(deterministic_curve, xmin, xmax)
+    x2, y2 = _curve_step_xy(compensated_curve, xmin, xmax)
+
+    fig = plt.figure(figsize=(8, 5))
+    ax = fig.add_subplot(1, 1, 1)
+    ax.step(x1, y1, where="post", label="Deterministic TIP")
+    ax.step(x2, y2, where="post", label="Compensated TIP-C")
+    ax.axvline(reference_price, linestyle="--", label="Forecast price")
+    ax.plot([reference_price], [reference_power], marker="o", linestyle="None", label="Reference point")
+    ax.set_xlabel("Price [EUR/MWh]")
+    ax.set_ylabel("Production [MW]")
+    ax.set_title(f"MTU {mtu_index + 1} bid curve")
+    ax.set_xlim(xmin, xmax)
+    ax.set_ylim(-5, max(max(y1), max(y2)) + 15)
+    ax.grid(True)
+    ax.legend()
+
+    out = Path(output_dir) / f"mtu_{mtu_index + 1:02d}_bid_curve.png"
+    fig.tight_layout()
+    fig.savefig(out, dpi=160)
+    plt.close(fig)
+    return out
+
+
+def plot_reference_schedule_and_prices(forecast, reference, output_dir):
+    mtus = list(range(1, len(forecast) + 1))
+
+    fig = plt.figure(figsize=(8, 5))
+    ax = fig.add_subplot(1, 1, 1)
+    ax.plot(mtus, forecast, marker="o")
+    ax.set_xlabel("MTU")
+    ax.set_ylabel("Forecast price [EUR/MWh]")
+    ax.set_title("Forecast prices")
+    ax.grid(True)
+    out = Path(output_dir) / "forecast_prices.png"
+    fig.tight_layout()
+    fig.savefig(out, dpi=160)
+    plt.close(fig)
+
+    fig = plt.figure(figsize=(8, 5))
+    ax = fig.add_subplot(1, 1, 1)
+    ax.step(mtus, reference, where="mid")
+    ax.plot(mtus, reference, marker="o", linestyle="None")
+    ax.set_xlabel("MTU")
+    ax.set_ylabel("Reference production [MW]")
+    ax.set_title("Deterministic reference production plan")
+    ax.grid(True)
+    out2 = Path(output_dir) / "reference_schedule.png"
+    fig.tight_layout()
+    fig.savefig(out2, dpi=160)
+    plt.close(fig)
+    return out, out2
+
+
+
+def plot_commitment_bid_point_changes(
+    base_points,
+    optimized_points,
+    output_dir,
+):
+    mtus = list(range(1, len(base_points) + 1))
+
+    base_thresholds = [b for _, b in base_points]
+    optimized_thresholds = [b for _, b in optimized_points]
+
+    base_powers = [p for p, _ in base_points]
+    optimized_powers = [p for p, _ in optimized_points]
+
+    fig = plt.figure(figsize=(8, 5))
+    ax = fig.add_subplot(1, 1, 1)
+    ax.plot(
+        mtus,
+        base_thresholds,
+        marker="o",
+        label="Deterministic TIP",
+    )
+    ax.plot(
+        mtus,
+        optimized_thresholds,
+        marker="o",
+        label="Compensated TIP-C",
+    )
+    ax.set_xlabel("MTU")
+    ax.set_ylabel("OFF->ON threshold [EUR/MWh]")
+    ax.set_title("Commitment-threshold changes")
+    ax.grid(True)
+    ax.legend()
+
+    out1 = Path(output_dir) / "commitment_threshold_changes.png"
+    fig.tight_layout()
+    fig.savefig(out1, dpi=160)
+    plt.close(fig)
+
+    fig = plt.figure(figsize=(8, 5))
+    ax = fig.add_subplot(1, 1, 1)
+    ax.plot(
+        mtus,
+        base_powers,
+        marker="o",
+        label="Deterministic TIP",
+    )
+    ax.plot(
+        mtus,
+        optimized_powers,
+        marker="o",
+        label="Compensated TIP-C",
+    )
+    ax.set_xlabel("MTU")
+    ax.set_ylabel("OFF->ON quantity [MW]")
+    ax.set_title("Commitment-quantity changes")
+    ax.grid(True)
+    ax.legend()
+
+    out2 = Path(output_dir) / "commitment_quantity_changes.png"
+    fig.tight_layout()
+    fig.savefig(out2, dpi=160)
+    plt.close(fig)
+
+    return out1, out2
+
+
+def create_all_graphs(
+    forecast,
+    reference,
+    base_curves,
+    final_curves,
+    base_points,
+    optimized_points,
+    output_dir,
+):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    created = []
+
+    created.extend(
+        plot_reference_schedule_and_prices(
+            forecast,
+            reference,
+            output_dir,
+        )
+    )
+
+    threshold_graph, quantity_graph = (
+        plot_commitment_bid_point_changes(
+            base_points,
+            optimized_points,
+            output_dir,
+        )
+    )
+
+    created.append(threshold_graph)
+    created.append(quantity_graph)
+
+    for t in range(len(base_curves)):
+        created.append(
+            plot_bid_curve_comparison(
+                mtu_index=t,
+                deterministic_curve=base_curves[t],
+                compensated_curve=final_curves[t],
+                reference_price=forecast[t],
+                reference_power=reference[t],
+                output_dir=output_dir,
+            )
+        )
+
+    print("\n" + "=" * 80)
+    print("GRAPHS CREATED")
+    print("=" * 80)
+
+    for path in created:
+        print(path)
+
+    return created
+
+def main():
+    config = PlantConfig()
+    points = [
+        OperatingPoint(0.0, 1.00),
+        OperatingPoint(40.0, 0.82),
+        OperatingPoint(80.0, 0.92),
+        OperatingPoint(100.0, 0.90),
+    ]
+    forecast = [35.0, 30.0, 45.0, 80.0, 110.0, 75.0, 40.0, 25.0]
+    model = HydroModel(config, points)
+
+    print("#" * 80)
+    print("TIP-C DEMONSTRATION")
+    print("Temporally Independent Perturbation - Compensated")
+    print("#" * 80)
+
+    print("\nPLANT ECONOMICS")
+    print(f"Water value: {config.water_value_eur_per_m3:.5f} EUR/m3")
+    print(f"Start cost: {config.start_cost_eur:.2f} EUR")
+    print(f"Stop cost: {config.stop_cost_eur:.2f} EUR")
+    print(f"Imbalance penalty: {config.imbalance_cost_eur_per_mwh:.2f} EUR/MWh (strongly discouraged)")
+    for p in model.power_levels:
+        if p > 0:
+            print(f"  P={p:6.1f} MW | flow={model.flow_m3s(p):7.2f} m3/s | water value={model.water_value_eur_per_mwh(p):7.2f} EUR/MWh")
+
+    reference, _ = stage_1_reference_plan(model, forecast)
+    base_curves = stage_2_tip(model, forecast, reference)
+    print_curves("DETERMINISTIC TIP BID CURVES", base_curves)
+
+    scenarios = generate_price_scenarios(forecast, n_random=200, seed=42)
+
+    base_commitment_points = [
+        (
+            float(first_positive_power(c)),
+            float(first_positive_threshold(c)),
+        )
+        for c in base_curves
+    ]
+
+    optimized_commitment_points, _ = optimize_commitment_bid_points(
+        model,
+        base_curves,
+        scenarios,
+    )
+
+    final_curves = apply_commitment_bid_points(
+        base_curves,
+        optimized_commitment_points,
+    )
+
+    print_curves("FINAL TIP-C BID CURVES", final_curves)
+
+    base_value, base_details = evaluate_commitment_bid_points(
+        model,
+        base_curves,
+        base_commitment_points,
+        scenarios,
+        details=True,
+    )
+
+    final_value, final_details = evaluate_commitment_bid_points(
+        model,
+        base_curves,
+        optimized_commitment_points,
+        scenarios,
+        details=True,
+    )
+
+    print("\n" + "=" * 80)
+    print("FINAL COMPARISON")
+    print("=" * 80)
+    print(f"Expected strategy value, TIP:   {base_value:,.2f} EUR")
+    print(f"Expected strategy value, TIP-C: {final_value:,.2f} EUR")
+    print(f"Improvement:                    {final_value-base_value:,.2f} EUR")
+    expected_tip_imbalance = sum(
+        row[0].probability
+        * sum(
+            abs(p_phys - p_market) * config.delta_t_hours
+            for p_phys, p_market in zip(row[2], row[1])
+        )
+        for row in base_details
+    )
+    expected_tipc_imbalance = sum(
+        row[0].probability
+        * sum(
+            abs(p_phys - p_market) * config.delta_t_hours
+            for p_phys, p_market in zip(row[2], row[1])
+        )
+        for row in final_details
+    )
+
+    print(
+        f"Expected imbalance, TIP:       "
+        f"{expected_tip_imbalance:,.2f} MWh"
+    )
+    print(
+        f"Expected imbalance, TIP-C:     "
+        f"{expected_tipc_imbalance:,.2f} MWh"
+    )
+    print("\nCommitment bid-point changes:")
+    for t, (base_point, final_point) in enumerate(
+        zip(base_commitment_points, optimized_commitment_points)
+    ):
+        p0, b0 = base_point
+        p1, b1 = final_point
+
+        print(
+            f"  MTU {t+1}: "
+            f"{p0:6.1f} MW @ {b0:8.3f} "
+            f"-> {p1:6.1f} MW @ {b1:8.3f} EUR/MWh "
+            f"(Delta P={p1-p0:+6.1f} MW, "
+            f"Delta B={b1-b0:+8.3f})"
+        )
+
+    print("\nExample scenario details (first 3):")
+    for base_row, final_row in zip(base_details[:3], final_details[:3]):
+        s = base_row[0]
+        print(f"\n{s.name}, p={s.probability:.3f}")
+        print("  Prices:        ", [round(x,1) for x in s.prices_eur_per_mwh])
+        print("  TIP market:    ", base_row[1])
+        print("  TIP physical:  ", base_row[2])
+        tip_imbalance_mwh = sum(
+            abs(p_phys - p_market) * config.delta_t_hours
+            for p_phys, p_market in zip(base_row[2], base_row[1])
+        )
+        print(f"  TIP imbalance:  {tip_imbalance_mwh:,.2f} MWh")
+        print(f"  TIP value:      {base_row[-1]:,.2f} EUR")
+        print("  TIP-C market:  ", final_row[1])
+        print("  TIP-C physical:", final_row[2])
+        tipc_imbalance_mwh = sum(
+            abs(p_phys - p_market) * config.delta_t_hours
+            for p_phys, p_market in zip(final_row[2], final_row[1])
+        )
+        print(f"  TIP-C imbalance:{tipc_imbalance_mwh:,.2f} MWh")
+        print(f"  TIP-C value:    {final_row[-1]:,.2f} EUR")
+
+    graph_dir = Path("/mnt/data/tip_c_demo_graphs_v5")
+    create_all_graphs(
+        forecast=forecast,
+        reference=reference,
+        base_curves=base_curves,
+        final_curves=final_curves,
+        base_points=base_commitment_points,
+        optimized_points=optimized_commitment_points,
+        output_dir=graph_dir,
+    )
+
+    print("\n" + "#" * 80)
+    print("TIP-C PROCESS COMPLETE")
+    print("#" * 80)
+
+
+if __name__ == "__main__":
+    main()
