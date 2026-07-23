@@ -1696,15 +1696,25 @@ def main():
         name="base_case",
 
         # Electricity-price forecast for each MTU
+        # forecast_prices_eur_per_mwh=[
+        #     35.0,
+        #     30.0,
+        #     45.0,
+        #     80.0,
+        #     110.0,
+        #     75.0,
+        #     40.0,
+        #     25.0,
+        # ],
         forecast_prices_eur_per_mwh=[
-            35.0,
-            30.0,
-            45.0,
-            80.0,
-            110.0,
-            75.0,
+            50.0,
             40.0,
-            25.0,
+            50.0,
+            40.0,
+            50.0,
+            40.0,
+            50.0,
+            40.0,
         ],
 
         # (Power MW, turbine efficiency)

@@ -2377,6 +2377,10 @@ def main():
             75.0,
             40.0,
             25.0,
+            100,
+            10,
+            100,
+            10
         ],
 
         # (Power MW, turbine efficiency)
@@ -2400,8 +2404,8 @@ def main():
         imbalance_cost_eur_per_mwh=1000.0,
 
         # Commitment constraints
-        min_up_mtus=2,
-        min_down_mtus=2,
+        min_up_mtus=1,
+        min_down_mtus=1,
 
         # 1.0 for hourly MTUs, 0.25 for 15-minute MTUs
         delta_t_hours=1.0,
